@@ -3,6 +3,37 @@
 All notable changes to the harness (the `code-harness` plugin, named
 `claude-code-harness` up to 0.6.x). Semver via git tags.
 
+## [0.10.0] — 2026-12-01
+
+Minor release: `/worklog --workoholic` logs the commit digest to Workoholic on
+the same local review page, through the Workoholic MCP connector.
+
+### Added
+
+- `worklog-app.py --service workoholic`. Workoholic has no script: only the
+  agent can call its connector. The agent writes the connector's listings
+  to disk before the server starts (`~/.config/workoholic/catalog.json`, the
+  relay directory's `entries.json`); the server appends each entry the user
+  sends to `requests.jsonl` and holds the page's request until the agent
+  answers. `worklog-app.py --watch DIR` prints the open requests for the
+  agent, `--answer DIR ID` stores its answer.
+- Before each write the agent lists the day again and refuses when
+  Workoholic holds entries the page did not show. A send nobody answers
+  times out after 180 s (`--relay-timeout`), stays open, and blocks that day
+  until it is answered.
+- `scripts/test-workoholic.sh` and `scripts/test-workoholic-app.py`: offline
+  tests that play the agent on the relay directory, run by
+  `scripts/verify.sh`.
+
+### Changed
+
+- The page takes `can_update` from the server. The connector cannot change a
+  time entry, so for Workoholic an existing entry shows as final and a day
+  only offers “New entry” beside it. Harvest and Clockify are unchanged.
+- `worklog-app.py` reaches a tracker through a backend, `script` or `relay`.
+  A `workoholic.sh` with the scripts' command contract would replace the
+  relay by changing the service's backend.
+
 ## [0.9.0] — 2026-11-01
 
 Minor release: `/worklog --clockify` logs the commit digest to Clockify on the

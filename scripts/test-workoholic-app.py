@@ -1,0 +1,184 @@
+"""scripts/test-workoholic-app.py — drives skills/worklog/worklog-app.py --service workoholic.
+
+Called by scripts/test-workoholic.sh with APP (the server script) and T (an
+empty temp directory). Workoholic has no script and no HTTP API here: the
+server relays every write to the agent through a directory. This test plays
+the agent — it reads requests with `--watch`, answers them with `--answer` —
+and checks the reads served from the connector's listings, the refusal of
+updates, the double-log guards and what happens when nobody answers. The
+guards shared by every service (key, Host, body checks) are covered by
+scripts/test-harvest-app.py.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+APP, T = os.environ["APP"], Path(os.environ["T"])
+RELAY, CATALOG, BATCH, PROJECTS = T / "relay", T / "catalog.json", T / "batch.json", T / "projects.json"
+P1, P2 = "aaaaaaaa-0000-4000-8000-000000000001", "aaaaaaaa-0000-4000-8000-000000000002"
+PROG, PM = "bbbbbbbb-0000-4000-8000-000000000001", "bbbbbbbb-0000-4000-8000-000000000002"
+E1, E2, E3, E9 = (f"cccccccc-0000-4000-8000-00000000000{i}" for i in (1, 2, 3, 9))
+NEW1, NEW2 = "dddddddd-0000-4000-8000-000000000001", "dddddddd-0000-4000-8000-000000000002"
+fails = 0
+
+
+def check(cond, good, bad):
+    global fails
+    print(f"  ✓ {good}" if cond else f"  ✗ {bad}")
+    fails += 0 if cond else 1
+
+
+def entry(entry_id, day, minutes, project, work_type, description):
+    return {"id": entry_id, "day": day, "minutes": minutes, "duration": f"{minutes // 60}:{minutes % 60:02d}",
+            "project_id": project, "work_type_id": work_type, "description": description, "todo_id": None}
+
+
+RELAY.mkdir()
+CATALOG.write_text(json.dumps({
+    "clients": [{"id": "eeeeeeee-0000-4000-8000-000000000001", "name": "Acme",
+                 "projects": [{"id": P1.upper(), "name": "Intranet"}, {"id": P2, "name": "Web"}]}],
+    "work_types": [{"id": PM, "name": "Project Management"}, {"id": PROG, "name": "Programming"}],
+    "default_work_type_id": PM,
+}))
+(RELAY / "entries.json").write_text(json.dumps({"total": {"minutes": 300}, "entries": [
+    entry(E1, "2026-10-14", 120, P1, PROG, "old work"),
+    entry(E2, "2026-10-14", 60, P1, PM, "a meeting"),
+    entry(E3, "2026-10-14", 120, P2, PROG, "another project"),
+]}))
+(RELAY / "answer-stale.json").write_text("{}")
+BATCH.write_text(json.dumps([{"date": "2026-10-15", "hours": 1.5, "notes": "theme"}]))
+env = {**os.environ, "WORKOHOLIC_PROJECTS": str(PROJECTS)}
+base_args = [sys.executable, APP, str(BATCH), "--from", "2026-10-13", "--to", "2026-10-15", "--service", "workoholic"]
+
+refused = subprocess.run(base_args, env=env, capture_output=True, text=True)
+check(refused.returncode == 2 and "--relay" in refused.stderr, "the server refuses to start without a relay directory",
+      f"no --relay: {refused.returncode} {refused.stderr}")
+
+server = subprocess.Popen(
+    [*base_args, "--relay", str(RELAY), "--catalog", str(CATALOG), "--project", P1, "--repo", "/repo/a",
+     "--relay-timeout", "2"],
+    env=env, stdout=subprocess.PIPE, text=True)
+base, key = server.stdout.readline().strip().split("/#k=")
+
+
+def call(path, body=None):
+    h = {"X-Worklog-Key": key, **({"Content-Type": "application/json"} if body is not None else {})}
+    data = None if body is None else json.dumps(body).encode()
+    try:
+        with urllib.request.urlopen(urllib.request.Request(base + path, data=data, headers=h), timeout=30) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"null")
+
+
+def tool(*args, stdin=None):
+    return subprocess.run([sys.executable, APP, *args], input=stdin, capture_output=True, text=True, timeout=30)
+
+
+def agent(answer, seen):
+    """Play the agent for one request: wait for it, record it, answer it."""
+    request = json.loads(tool("--watch", str(RELAY), "--once").stdout.splitlines()[0])
+    seen.append(request)
+    tool("--answer", str(RELAY), request["id"], stdin=json.dumps(answer))
+
+
+def apply_with_agent(body, answer):
+    seen = []
+    thread = threading.Thread(target=agent, args=(answer, seen))
+    thread.start()
+    result = call("/api/apply", body)
+    thread.join()
+    return (*result, seen[0])
+
+
+try:
+    check(not (RELAY / "answer-stale.json").exists() and (RELAY / "server.pid").exists(),
+          "a start clears the previous run's answers", "stale relay files survived the start")
+
+    code, st = call("/api/state")
+    projects = {p["project_id"]: p for p in st.get("projects", [])}
+    check(code == 200 and st["service"] == "Workoholic" and st["flag"] == "--workoholic"
+          and st["can_update"] is False and st["relayed"] is True and st["project_id"] == P1,
+          "state names Workoholic, relayed and without updates", f"state {code}: {st}")
+    check(projects.get(P1, {}).get("task_id") == PROG and projects[P1]["label"] == "Acme / Intranet"
+          and projects[P2]["loggable"],
+          "every catalog project is loggable under the Programming work type", f"projects {st.get('projects')}")
+
+    code, ent = call(f"/api/entries?project={P1}")
+    check(code == 200 and [(e["id"], e["hours"], e["notes"]) for e in ent] == [(E1, 2, "old work")],
+          "entries are the project's Programming entries, minutes as hours", f"entries {code}: {ent}")
+
+    code, res = call("/api/apply", {"project_id": P1, "date": "2026-10-14", "hours": 3, "notes": "x", "entry_id": E1})
+    check(code == 400 and "cannot be changed" in res["error"], "an update is refused", f"update got {code}: {res}")
+    code, res = call("/api/apply", {"project_id": P1, "date": "2026-10-14", "hours": 1, "notes": "x", "entry_id": None})
+    check(code == 409, "a create on a day that already has an entry is refused", f"duplicate create got {code}: {res}")
+    code, res = call("/api/apply", {"project_id": P1, "date": "2026-10-15", "hours": 1, "notes": " ", "entry_id": None})
+    check(code == 400, "a create without a description is refused", f"empty notes got {code}: {res}")
+    check((RELAY / "requests.jsonl").read_text() == "", "none of the refusals reached the agent", "a refused write was relayed")
+
+    code, res, req = apply_with_agent(
+        {"project_id": P1, "date": "2026-10-15", "hours": 1.5, "notes": "theme\nmore", "entry_id": None},
+        {"entry_id": NEW1.upper()})
+    check(code == 200 and res["action"] == "created" and res["entry"]["id"] == NEW1,
+          "a create waits for the agent and returns the new entry", f"create {code}: {res}")
+    check(req["cmd"] == "log" and req["day"] == "2026-10-15" and req["duration"] == "1:30" and req["project_id"] == P1
+          and req["work_type_id"] == PROG and req["description"] == "theme\nmore" and req["expect_entry_ids"] == []
+          and req["idempotency_key"],
+          "the request carries day, H:MM, project, work type, notes and an idempotency key", f"request {req}")
+    row = next((r for r in json.loads(BATCH.read_text()) if r["date"] == "2026-10-15"), {})
+    code, ent = call(f"/api/entries?project={P1}")
+    check(row.get("entry_id") == NEW1 and NEW1 in [e["id"] for e in ent],
+          "the entry is written back to the batch and shown without another read", f"row {row} entries {ent}")
+
+    code, res, req = apply_with_agent(
+        {"project_id": P1, "date": "2026-10-13", "hours": 2, "notes": "y", "entry_id": None},
+        {"error": "2026-10-13 already holds an entry", "day_entries": [entry(E9, "2026-10-13", 45, P1, PROG, "by hand")]})
+    code2, ent = call(f"/api/entries?project={P1}")
+    check(code == 502 and "already holds" in res["error"] and (E9, 0.75) in [(e["id"], e["hours"]) for e in ent],
+          "the agent's refusal reaches the page and its fresh listing replaces the day", f"refusal {code}: {res} entries {ent}")
+
+    body = {"project_id": P1, "date": "2026-10-14", "hours": 1, "notes": "late", "entry_id": None, "new": True}
+    code, res = call("/api/apply", body)
+    check(code == 502 and "did not answer" in res["error"], "a send nobody answers times out", f"timeout got {code}: {res}")
+    code, res = call("/api/apply", body)
+    check(code == 409 and "still waiting" in res["error"], "the same day cannot be sent again while that send is open",
+          f"second send got {code}: {res}")
+    pending = json.loads(tool("--watch", str(RELAY), "--once").stdout.splitlines()[0])
+    check(pending["description"] == "late" and pending["expect_entry_ids"] == [E1],
+          "a later watch hands out the unanswered request", f"pending {pending}")
+
+    bad = [tool("--answer", str(RELAY), "nope", stdin='{"entry_id": "%s"}' % NEW2),
+           tool("--answer", str(RELAY), pending["id"], stdin='{"entry_id": "12"}'),
+           tool("--answer", str(RELAY), pending["id"], stdin='{"error": ""}'),
+           tool("--answer", str(RELAY), pending["id"], stdin="not json")]
+    check(all(b.returncode != 0 for b in bad), "an answer for an unknown request or without a valid result is refused",
+          f"bad answers exited {[b.returncode for b in bad]}")
+    good = tool("--answer", str(RELAY), pending["id"], stdin=json.dumps({"entry_id": NEW2}))
+    twice = tool("--answer", str(RELAY), pending["id"], stdin=json.dumps({"entry_id": NEW2}))
+    code, ent = call(f"/api/entries?project={P1}")
+    check(good.returncode == 0 and twice.returncode != 0 and NEW2 in [e["id"] for e in ent],
+          "a late answer is taken once and shows on the next read", f"late answer {good.returncode}/{twice.returncode}: {ent}")
+
+    code, _ = call("/api/project", {"project_id": P2})
+    check(code == 200 and json.loads(PROJECTS.read_text()) == {"/repo/a": P2},
+          "choosing a project remembers it for the repo", f"project got {code}")
+
+    watcher = subprocess.Popen([sys.executable, APP, "--watch", str(RELAY)], stdout=subprocess.PIPE, text=True)
+    code, _ = call("/api/done", {})
+    out, _ = watcher.communicate(timeout=20)
+    check(code == 200 and json.loads(out) == {"exit": "done"},
+          "done ends the watch with the server's exit", f"done {code}, watch printed {out!r}")
+    server.wait(timeout=20)
+    gone = tool("--watch", str(RELAY))
+    check(gone.returncode == 0 and "exit" in gone.stdout, "a watch on a finished server ends at once", f"watch {gone.stdout!r}")
+finally:
+    if server.poll() is None:
+        server.kill()
+
+raise SystemExit(1 if fails else 0)

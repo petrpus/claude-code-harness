@@ -1,7 +1,7 @@
 ---
 name: worklog
-description: Generate a per-day, per-author time-tracking summary from git commits across all local and remote branches. Optional integer argument = days back (default 3). With --harvest or --clockify, open a local page to review the days against that time tracker and create or update the entries there.
-argument-hint: "[days-back, default 3] [--harvest|--clockify]"
+description: Generate a per-day, per-author time-tracking summary from git commits across all local and remote branches. Optional integer argument = days back (default 3). With --harvest, --clockify or --workoholic, open a local page to review the days against that time tracker and create or update the entries there.
+argument-hint: "[days-back, default 3] [--harvest|--clockify|--workoholic]"
 ---
 
 # /worklog
@@ -11,9 +11,9 @@ Daily commit-history digest for time tracking. Walks `git log --all` (local + re
 ## Inputs
 
 - A number — optional integer **X**, the number of days back from today (inclusive). Defaults to `3` (= today and the previous 3 days, so 4 calendar days).
-- `--harvest` or `--clockify` — after the digest, log the days into that time
-  tracker through the `## Time-tracker mode` flow below. The integer may come
-  before or after the flag; the two flags exclude each other.
+- `--harvest`, `--clockify` or `--workoholic` — after the digest, log the days
+  into that time tracker through the `## Time-tracker mode` flow below. The
+  integer may come before or after the flag; the flags exclude each other.
 
 ## Behavior
 
@@ -23,8 +23,8 @@ Daily commit-history digest for time tracking. Walks `git log --all` (local + re
 TRACKER=""; X=""
 for a in $ARGUMENTS; do
   case "$a" in
-    --harvest|--clockify)
-      [[ -z "$TRACKER" || "$TRACKER" == "${a#--}" ]] || { echo "worklog: --harvest and --clockify exclude each other"; exit 1; }
+    --harvest|--clockify|--workoholic)
+      [[ -z "$TRACKER" || "$TRACKER" == "${a#--}" ]] || { echo "worklog: --harvest, --clockify and --workoholic exclude each other"; exit 1; }
       TRACKER="${a#--}" ;;
     *) X="$a" ;;
   esac
@@ -102,7 +102,7 @@ If multiple authors, render one `### {author}` section per author, days in desce
 
 ### 6. Ask about saving
 
-With `--harvest` or `--clockify`, skip this step and continue with `## Time-tracker mode`.
+With `--harvest`, `--clockify` or `--workoholic`, skip this step and continue with `## Time-tracker mode`.
 
 After printing, ask the user (one sentence, no menu) whether to save the output as a markdown file to the project's `tmp/` directory.
 
@@ -116,11 +116,13 @@ out="tmp/worklog-$(date -d "${X} days ago" +%Y-%m-%d)_to_$(date +%Y-%m-%d).md"
 
 Filename pattern: `tmp/worklog-{from}_to_{to}.md`. If the file already exists, overwrite without prompting (it's a regenerated artifact, not history).
 
-## Time-tracker mode (`--harvest` / `--clockify`)
+## Time-tracker mode (`--harvest` / `--clockify` / `--workoholic`)
 
 Turns the digest into time entries for **the user running the skill** (their
 own commits only — never log another author's work), on the **Programming**
-task, in Harvest (`--harvest`) or Clockify (`--clockify`). The user reviews
+task, in Harvest (`--harvest`), Clockify (`--clockify`) or Workoholic
+(`--workoholic`). Workoholic is reached through its connector instead of a
+script: read `### Workoholic` below first, it replaces steps 0, 2 and 3. The user reviews
 and sends them on a local page: a project select, what the tracker already
 holds for that project and task in the window, and an editable proposal per
 day with a button that creates the entry or updates the existing one.
@@ -268,11 +270,92 @@ workspace demands; a 429 is the rate limit, so wait and send again. The user
 has to fix the first two in the tracker. Undo is per entry:
 `{tracker}.sh delete <entry_id>`.
 
+### Workoholic (`--workoholic`)
+
+Workoholic has no script, token or `setup`. It is reached through the
+Workoholic MCP connector, whose tools only you can call (`list_time_entries`,
+`list_projects_for_time`, `create_time_entry`; their names carry the
+connector's prefix, and deferred ones are loaded with ToolSearch first). The
+page and its server are the same, but you are their backend: you hand the
+server what the connector lists, and you write each entry the user sends from
+the page. The connector creates time entries and cannot change or delete
+them, so the page shows an existing entry as final and only offers “New
+entry” beside it. `{relay}` below is `tmp/worklog-workoholic-{from}_to_{to}.relay`.
+
+**0. Connector.** Call `list_time_entries` with `from` and `to` of the window
+(at most 62 days per call: split a longer window and join the `entries`). No
+such tool, or an authorisation error, means the connector is not connected:
+tell the user to connect Workoholic in their Claude connectors and stop.
+
+**1. Proposals.** As in step 1, in `tmp/worklog-workoholic-{from}_to_{to}.json`.
+Every day needs notes: Workoholic refuses an entry without a description.
+
+**2. Listings and project.** `mkdir -p {relay}` and write the result of
+`list_time_entries` to `{relay}/entries.json`, verbatim. If
+`~/.config/workoholic/catalog.json` is missing, older than 7 days, or lacks a
+project the user expects, call `list_projects_for_time` and write its result
+there, verbatim. Copy ids exactly: the server refuses a file with a malformed
+id. Pick the project that fits the repo from the catalog, as in step 2.
+
+**3. Page and watch.** Start the server as a background task:
+
+```bash
+python3 ${CLAUDE_PLUGIN_ROOT}/skills/worklog/worklog-app.py \
+  tmp/worklog-workoholic-{from}_to_{to}.json --service workoholic --from {from} --to {to} \
+  --relay {relay} --project {project_id} --repo "$(git rev-parse --show-toplevel)" --open
+```
+
+Give the user the URL from its first output line, and tell them that every
+send is written by you, so it takes a moment and needs this session running.
+Then watch for the page's requests with the Monitor tool, at its longest
+timeout, and start it again whenever it expires while the server still runs:
+
+```bash
+python3 ${CLAUDE_PLUGIN_ROOT}/skills/worklog/worklog-app.py --watch {relay}
+```
+
+Without a Monitor tool, run the same command with `--once` as a background
+task: it exits at the first open request, and you start it again after
+answering. Each line the watch prints is one request, and it prints a request
+again after a restart until it is answered:
+
+```json
+{"id": "4f0c…", "cmd": "log", "day": "2026-10-14", "duration": "7:15", "project_id": "…", "work_type_id": "…", "description": "…", "idempotency_key": "worklog-4f0c…", "expect_entry_ids": []}
+```
+
+Answer each request, one at a time, in the order they arrive:
+
+1. Call `list_time_entries` with `from` = `to` = `day`. The ids of that day's
+   entries with the request's `project_id` and `work_type_id` must be exactly
+   `expect_entry_ids`. If they are not, the page is stale: write nothing and
+   answer with an error and the day's entries as listed.
+2. Otherwise call `create_time_entry` with the request's `day`, `duration`,
+   `project_id`, `work_type_id`, `description` and `idempotency_key`,
+   unchanged, and no `todo_id`.
+3. Answer with the new entry's id, or with the connector's refusal as it is:
+
+```bash
+python3 ${CLAUDE_PLUGIN_ROOT}/skills/worklog/worklog-app.py --answer {relay} {id} <<'JSON'
+{"entry_id": "…"}
+JSON
+# or: {"error": "2026-10-14 already holds an entry the page did not show", "day_entries": [ …the day's entries… ]}
+```
+
+The page waits 180 s for an answer. Answer a request you reach later than
+that all the same: the server takes a late answer, and an unanswered request
+blocks that day on the page. A `{"exit": …}` line means the server has ended
+and the watch with it.
+
+**4. Report.** As in step 4. There is no undo from here: the user deletes or
+edits an entry in Workoholic.
+
 ### Rules
 
 - Every write to the tracker is a click of the user on the page. The skill
   never calls `log`, `update`, `log-batch` or `delete` itself, except `delete`
-  when the user asks for it in the chat.
+  when the user asks for it in the chat. In Workoholic the skill calls
+  `create_time_entry` only to answer a request the watch printed, with that
+  request's values.
 - The page and the server never see the token; it stays in
   `~/.config/{tracker}/env`, read only by `{tracker}.sh`.
 - The server binds 127.0.0.1 only and exits on Done or when idle. Never expose
@@ -313,6 +396,7 @@ has to fix the first two in the tracker. Undo is per entry:
 - **`git fetch` failed (offline)** → proceed with local refs, mention it in a one-line preamble so the user knows the digest may miss teammates' work.
 - **Detached HEAD / shallow clone** → still works, but warn that history may be incomplete.
 - **X = 0** → only today's commits.
-- **`--harvest` / `--clockify` with no commits by the user in the window** → say so and stop; there is nothing to log.
+- **`--harvest` / `--clockify` / `--workoholic` with no commits by the user in the window** → say so and stop; there is nothing to log.
 - **`{tracker}.sh projects` prints `[]`** (no active assignments in Harvest, no active project in the Clockify workspace) → stop and say so.
 - **`--harvest` / `--clockify` without python3** → say so; the page needs it. `{tracker}.sh log` / `update` still work by hand.
+- **`--workoholic` and the session ends while the page is open** → the page's sends time out and say so; nothing is written. Run `/worklog --workoholic` again.
