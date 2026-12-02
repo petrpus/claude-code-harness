@@ -126,9 +126,15 @@ Hook rules:
 
 ## This repo does NOT need MCP servers
 
-Nothing here calls MCP. GitHub interaction goes through the `gh` CLI. If a web/mobile
-Claude Code session attaches account-level MCP connectors, that is environment
-config, unrelated to this repo, and only adds session-init overhead.
+Nothing here needs MCP to work. GitHub interaction goes through the `gh` CLI. If a
+web/mobile Claude Code session attaches account-level MCP connectors, that is
+environment config, unrelated to this repo, and only adds session-init overhead.
+
+One skill uses a connector when the user asks for it: `/worklog --workoholic`
+calls the user's own Workoholic connector, because Workoholic has no API token a
+script could hold. The plugin ships no MCP server and no `.mcp.json` for it, and
+`--harvest` / `--clockify` stay script-only. Do not add another connector
+dependency without an equally hard reason.
 
 ## Skill frontmatter rules
 

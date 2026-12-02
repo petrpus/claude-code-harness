@@ -5,7 +5,8 @@ empty temp directory). Workoholic has no script and no HTTP API here: the
 server relays every write to the agent through a directory. This test plays
 the agent — it reads requests with `--watch`, answers them with `--answer` —
 and checks the reads served from the connector's listings, the refusal of
-updates, the double-log guards and what happens when nobody answers. The
+updates, the double-log guards, what happens when nobody answers or answers
+late, and a watch started before the server. The
 guards shared by every service (key, Host, body checks) are covered by
 scripts/test-harvest-app.py.
 """
@@ -15,6 +16,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -23,8 +25,8 @@ APP, T = os.environ["APP"], Path(os.environ["T"])
 RELAY, CATALOG, BATCH, PROJECTS = T / "relay", T / "catalog.json", T / "batch.json", T / "projects.json"
 P1, P2 = "aaaaaaaa-0000-4000-8000-000000000001", "aaaaaaaa-0000-4000-8000-000000000002"
 PROG, PM = "bbbbbbbb-0000-4000-8000-000000000001", "bbbbbbbb-0000-4000-8000-000000000002"
-E1, E2, E3, E9 = (f"cccccccc-0000-4000-8000-00000000000{i}" for i in (1, 2, 3, 9))
-NEW1, NEW2 = "dddddddd-0000-4000-8000-000000000001", "dddddddd-0000-4000-8000-000000000002"
+E1, E2, E3, E4, E9 = (f"cccccccc-0000-4000-8000-00000000000{i}" for i in (1, 2, 3, 4, 9))
+NEW1, NEW2, NEW3 = (f"dddddddd-0000-4000-8000-00000000000{i}" for i in (1, 2, 3))
 fails = 0
 
 
@@ -50,6 +52,7 @@ CATALOG.write_text(json.dumps({
     entry(E1, "2026-10-14", 120, P1, PROG, "old work"),
     entry(E2, "2026-10-14", 60, P1, PM, "a meeting"),
     entry(E3, "2026-10-14", 120, P2, PROG, "another project"),
+    entry(E4, "2026-10-13", 30, P2, PROG, "another project, another day"),
 ]}))
 (RELAY / "answer-stale.json").write_text("{}")
 BATCH.write_text(json.dumps([{"date": "2026-10-15", "hours": 1.5, "notes": "theme"}]))
@@ -59,6 +62,38 @@ base_args = [sys.executable, APP, str(BATCH), "--from", "2026-10-13", "--to", "2
 refused = subprocess.run(base_args, env=env, capture_output=True, text=True)
 check(refused.returncode == 2 and "--relay" in refused.stderr, "the server refuses to start without a relay directory",
       f"no --relay: {refused.returncode} {refused.stderr}")
+
+
+def start(catalog):
+    path = T / "bad-catalog.json"
+    path.write_text(json.dumps(catalog))
+    return subprocess.run([*base_args, "--relay", str(RELAY), "--catalog", str(path)], env=env,
+                          capture_output=True, text=True, timeout=30)
+
+
+good_catalog = json.loads(CATALOG.read_text())
+for label, catalog, expect in [
+    ("a client whose projects are null and a work type list without Programming",
+     {"clients": [{"name": "Acme", "projects": None}], "work_types": [{"id": PM, "name": "Project Management"}]},
+     "Project Management"),
+    ("a catalog that is a list", [], "JSON object"),
+    ("a client that is not an object", {**good_catalog, "clients": ["Acme"]}, "client"),
+    ("a project without an id", {**good_catalog, "clients": [{"name": "A", "projects": [{"name": "x"}]}]}, "project"),
+]:
+    bad = start(catalog)
+    check(bad.returncode == 2 and expect in bad.stderr and "Traceback" not in bad.stderr,
+          f"{label} is refused at the start with a message", f"{label}: {bad.returncode} {bad.stderr}")
+
+# A previous run's leftovers, and a watch that starts before the server does:
+# it must neither end on the old `closed` nor hand out the old request.
+(RELAY / "closed").write_text('{"exit": "idle"}')
+(RELAY / "server.pid").write_text("1\n")
+for leftover in ("closed", "server.pid"):
+    os.utime(RELAY / leftover, (time.time() - 3600,) * 2)
+(RELAY / "requests.jsonl").write_text(json.dumps({"id": "stale-request", "cmd": "log", "day": "2026-10-13"}) + "\n")
+early = subprocess.Popen([sys.executable, APP, "--watch", str(RELAY)], stdout=subprocess.PIPE, text=True)
+time.sleep(1.5)
+check(early.poll() is None, "a watch started before the server waits for it", f"early watch exited {early.poll()}")
 
 server = subprocess.Popen(
     [*base_args, "--relay", str(RELAY), "--catalog", str(CATALOG), "--project", P1, "--repo", "/repo/a",
@@ -142,6 +177,9 @@ try:
     code2, ent = call(f"/api/entries?project={P1}")
     check(code == 502 and "already holds" in res["error"] and (E9, 0.75) in [(e["id"], e["hours"]) for e in ent],
           "the agent's refusal reaches the page and its fresh listing replaces the day", f"refusal {code}: {res} entries {ent}")
+    code2, other = call(f"/api/entries?project={P2}")
+    check(sorted(e["id"] for e in other) == [E3, E4],
+          "a listing of the request's project leaves the other projects' entries of that day", f"other project {other}")
 
     body = {"project_id": P1, "date": "2026-10-14", "hours": 1, "notes": "late", "entry_id": None, "new": True}
     code, res = call("/api/apply", body)
@@ -164,6 +202,27 @@ try:
     code, ent = call(f"/api/entries?project={P1}")
     check(good.returncode == 0 and twice.returncode != 0 and NEW2 in [e["id"] for e in ent],
           "a late answer is taken once and shows on the next read", f"late answer {good.returncode}/{twice.returncode}: {ent}")
+    # The page gave up on that send and still shows only E1: the same click
+    # again must not log the day a second time.
+    code, res = call("/api/apply", {**body, "shown": [E1]})
+    check(code == 409 and NEW2 in res["error"], "a resend from a page that has not shown the late entry is refused",
+          f"stale resend got {code}: {res}")
+    code, res = call("/api/apply", {**body, "shown": "x"})
+    check(code == 400, "a malformed shown list is refused", f"bad shown got {code}: {res}")
+    check(sum(1 for r in (RELAY / "requests.jsonl").read_text().splitlines() if '"late"' in r) == 1,
+          "neither of them reached the agent", "a stale resend was relayed")
+
+    # An answer that comes when no request reads the relay is picked up by the heartbeat.
+    body3 = {"project_id": P2, "date": "2026-10-15", "hours": 0.5, "notes": "quiet", "entry_id": None, "shown": []}
+    code, res = call("/api/apply", body3)
+    quiet = json.loads(tool("--watch", str(RELAY), "--once").stdout.splitlines()[0])
+    tool("--answer", str(RELAY), quiet["id"], stdin=json.dumps({"entry_id": NEW3}))
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and not any(r.get("entry_id") == NEW3 for r in json.loads(BATCH.read_text())):
+        time.sleep(0.3)
+    rows = {r.get("entry_id"): r for r in json.loads(BATCH.read_text())}
+    check(code == 502 and rows.get(NEW3, {}).get("hours") == 0.5 and rows[NEW3]["project_id"] == P2,
+          "a late answer is written back to the batch without a page request", f"quiet send {code}, rows {rows}")
 
     code, _ = call("/api/project", {"project_id": P2})
     check(code == 200 and json.loads(PROJECTS.read_text()) == {"/repo/a": P2},
@@ -175,10 +234,22 @@ try:
     check(code == 200 and json.loads(out) == {"exit": "done"},
           "done ends the watch with the server's exit", f"done {code}, watch printed {out!r}")
     server.wait(timeout=20)
+    lines = [json.loads(line) for line in server.stdout.read().splitlines()]
+    check([(l["entry_id"], l.get("late", False)) for l in lines if "entry_id" in l]
+          == [(NEW1, False), (NEW2, True), (NEW3, True)] and lines[-1] == {"exit": "done"},
+          "stdout reports every entry, the late ones marked, before the exit line", f"stdout {lines}")
+    out, _ = early.communicate(timeout=20)
+    early_lines = [json.loads(line) for line in out.splitlines()]
+    check(early_lines[-1] == {"exit": "done"} and "stale-request" not in [l.get("id") for l in early_lines]
+          and pending["id"] in [l.get("id") for l in early_lines],
+          "the early watch served this run's requests only and ended with it", f"early watch printed {early_lines}")
+    check(not (RELAY / "server.pid").exists(), "the server removes its heartbeat on exit", "server.pid survived the exit")
     gone = tool("--watch", str(RELAY))
-    check(gone.returncode == 0 and "exit" in gone.stdout, "a watch on a finished server ends at once", f"watch {gone.stdout!r}")
+    check(gone.returncode == 0 and json.loads(gone.stdout) == {"exit": "done"},
+          "a watch on a finished server ends by itself", f"watch {gone.stdout!r}")
 finally:
-    if server.poll() is None:
-        server.kill()
+    for proc in (server, early):
+        if proc.poll() is None:
+            proc.kill()
 
 raise SystemExit(1 if fails else 0)

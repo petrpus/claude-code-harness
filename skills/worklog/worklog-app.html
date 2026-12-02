@@ -221,8 +221,11 @@ function pending(date) {
     if (e && Number(e.hours) === h && (e.notes || "") === rs.notes.trim()) return null;
   }
   // `new` only when the user picked "New entry" beside existing ones; the
-  // server refuses a plain create on a day that already has an entry.
-  return { date, hours: h, notes: rs.notes.trim(), entry_id: target === "new" ? null : target, new: rs.target === "new" };
+  // server refuses a plain create on a day that already has an entry. `shown`
+  // is what this page listed for the day: the server refuses a write when the
+  // tracker holds an entry that is not in it.
+  return { date, hours: h, notes: rs.notes.trim(), entry_id: target === "new" ? null : target, new: rs.target === "new",
+    shown: dayEntries(date).map((e) => e.id) };
 }
 
 function render() {

@@ -20,7 +20,17 @@ the same local review page, through the Workoholic MCP connector.
 - Before each write the agent lists the day again and refuses when
   Workoholic holds entries the page did not show. A send nobody answers
   times out after 180 s (`--relay-timeout`), stays open, and blocks that day
-  until it is answered.
+  until it is answered. An answer that comes later is still reported on
+  stdout (`"late": true`) and written back to the proposals file. A request
+  the watch prints a second time is recognised by its own entry in the day's
+  listing instead of being refused as a stale page.
+- The server keeps a heartbeat in the relay directory (`server.pid`, touched
+  every 5 s, removed on exit). `--watch` hands out requests only while it is
+  fresh, so a watch started alongside the server neither ends on the previous
+  run's `closed` file nor serves its requests, and a crashed server is noticed
+  even when its pid is reused.
+- The server refuses to start, with a message, on a catalog of the wrong
+  shape or one without a work type named by `--task-name`.
 - `scripts/test-workoholic.sh` and `scripts/test-workoholic-app.py`: offline
   tests that play the agent on the relay directory, run by
   `scripts/verify.sh`.
@@ -30,6 +40,10 @@ the same local review page, through the Workoholic MCP connector.
 - The page takes `can_update` from the server. The connector cannot change a
   time entry, so for Workoholic an existing entry shows as final and a day
   only offers “New entry” beside it. Harvest and Clockify are unchanged.
+- The page sends the entry ids it showed for the day with every write, and
+  the server refuses a create when the tracker holds one that is not among
+  them. For all three trackers this closes the case where “New entry” is
+  sent from a page that has not yet shown an entry added meanwhile.
 - `worklog-app.py` reaches a tracker through a backend, `script` or `relay`.
   A `workoholic.sh` with the scripts' command contract would replace the
   relay by changing the service's backend.

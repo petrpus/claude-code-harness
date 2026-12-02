@@ -35,8 +35,10 @@ that address and port (no DNS rebinding), and every /api call must carry the
 per-run key from the URL fragment in an X-Worklog-Key header — a custom header
 cross-site pages cannot send without a CORS preflight this server never grants.
 A create on a day that already holds an entry of the project and task is
-refused unless the page says the user picked "New entry", so a stale or failed
-read of the entries cannot double-log a day.
+refused unless the page says the user picked "New entry", and any create is
+refused when the day holds an entry the page did not show (the page sends the
+ids it showed), so a stale or failed read of the entries cannot double-log a
+day.
 
 Workoholic has no script: it is reached through an MCP connector that only
 the agent running the skill can call. Its backend is a relay over the --relay
@@ -46,9 +48,14 @@ time entries), the server appends each write the user clicks to
 DIR/requests.jsonl and holds the page's request open, `--watch DIR` hands the
 request to the agent as a line of stdout, and the agent answers it with
 `--answer DIR ID` after calling the connector. The connector creates entries
-but cannot change them, so the page offers no update for this service. A
-workoholic.sh with the scripts' command contract would replace the relay by
-changing the service's "backend" below.
+but cannot change them, so the page offers no update for this service. An
+answer that arrives after the page stopped waiting is still taken: the entry
+is reported and written back like any other, with "late": true on its stdout
+line. The server touches DIR/server.pid every few seconds and removes it on
+exit; `--watch` hands out requests only while that heartbeat is fresh, so it
+never serves a previous run's leftovers. A workoholic.sh with the scripts'
+command contract would replace the relay by changing the service's "backend"
+below.
 
 Prints the page URL as the first stdout line, then one JSON line per applied
 entry. Exits when the page sends Done, or after --idle-minutes without a
@@ -75,6 +82,14 @@ from urllib.parse import parse_qs, urlparse
 HERE = Path(__file__).resolve().parent
 PAGE = HERE / "worklog-app.html"
 MAX_BODY = 1 << 20
+# Relay liveness: the server touches server.pid every BEAT seconds; a watch
+# takes a heartbeat older than BEAT_STALE for a dead server. For its first
+# WATCH_GRACE seconds a watch distrusts what was on disk before it started,
+# so one started alongside the server waits for it instead of reading the
+# previous run's files.
+BEAT = 5
+BEAT_STALE = 20
+WATCH_GRACE = 10
 
 
 def _harvest_id(value):
@@ -222,6 +237,7 @@ class ScriptBackend:
     """Harvest and Clockify: every call runs the service's script."""
 
     can_update = True
+    relayed = False
 
     def projects(self):
         return service("projects")
@@ -230,6 +246,8 @@ class ScriptBackend:
         return service("entries", date_from, date_to, "--project", str(project_id))
 
     def log(self, date, hours, project, notes, existing):
+        # `existing` (the day's entry ids) is for backends that cannot
+        # re-read the tracker themselves; the script does not need it.
         args = ["log", date, str(hours), "--project", str(project["project_id"])]
         if project["task_id"] is not None:
             args += ["--task", str(project["task_id"])]
@@ -239,6 +257,9 @@ class ScriptBackend:
 
     def update(self, entry_id, hours, notes):
         return service_with_notes(["update", str(entry_id), "--hours", str(hours)], notes)
+
+    def beat(self):
+        pass
 
     def close(self, reason):
         pass
@@ -266,6 +287,31 @@ def relay_entry(raw):
         "project_id": ids["project_id"],
         "task_id": ids["work_type_id"],
     }
+
+
+def relay_catalog(catalog):
+    """The connector's projects listing, in the scripts' projects shape."""
+    if not isinstance(catalog, dict):
+        raise ValueError("the catalog must be a JSON object")
+    clients, work_types = catalog.get("clients"), catalog.get("work_types")
+    if not isinstance(clients, list) or not isinstance(work_types, list):
+        raise ValueError("the catalog must hold the connector's clients and work_types lists")
+    tasks = []
+    for t in work_types:
+        if not isinstance(t, dict) or _uuid_id(t.get("id")) is None or not isinstance(t.get("name"), str):
+            raise ValueError("the catalog holds a work type without a valid id and name")
+        tasks.append({"task_id": _uuid_id(t["id"]), "task": t["name"]})
+    projects = []
+    for c in clients:
+        if not isinstance(c, dict) or not isinstance(c.get("projects") or [], list):
+            raise ValueError("the catalog holds a client that is not an object with a projects list")
+        client = c.get("name") if isinstance(c.get("name"), str) else None
+        for p in c.get("projects") or []:
+            if not isinstance(p, dict) or _uuid_id(p.get("id")) is None or not isinstance(p.get("name"), str):
+                raise ValueError("the catalog holds a project without a valid id and name")
+            projects.append({"project_id": _uuid_id(p["id"]), "client": client, "project": p["name"],
+                             "tasks": tasks, "billable": None})
+    return projects, tasks
 
 
 def check_answer(answer):
@@ -305,35 +351,30 @@ class RelayBackend:
     """Workoholic: reads come from what the agent fetched, writes wait for the agent."""
 
     can_update = False
+    relayed = True
 
     def __init__(self, directory, catalog, timeout):
         self.dir = Path(directory)
         self.timeout = timeout
         self.lock = threading.Lock()
+        # request id → (request, minutes) for every send not settled yet.
         self.outstanding = {}
-        clients, work_types = catalog.get("clients"), catalog.get("work_types")
-        if not isinstance(clients, list) or not isinstance(work_types, list):
-            raise ValueError("the catalog must hold the connector's clients and work_types lists")
-        tasks = [{"task_id": _uuid_id(t.get("id")), "task": t.get("name")} for t in work_types]
-        self.catalog = [
-            {"project_id": _uuid_id(p.get("id")), "client": c.get("name"), "project": p.get("name"),
-             "tasks": tasks, "billable": None}
-            for c in clients for p in c.get("projects", [])
-        ]
-        if any(t["task_id"] is None or not isinstance(t["task"], str) for t in tasks) or any(
-            p["project_id"] is None or not isinstance(p["project"], str) for p in self.catalog
-        ):
-            raise ValueError("the catalog holds a project or work type without a valid id and name")
+        # Called with (request, entry) for an answer that came after the page
+        # stopped waiting; main() points it at the app's bookkeeping.
+        self.on_late = None
+        self.catalog, self.tasks = relay_catalog(catalog)
         listed = read_json(self.dir / "entries.json", None)
         if not isinstance(listed, dict) or not isinstance(listed.get("entries"), list):
             raise ValueError(f"{self.dir / 'entries.json'} must hold the connector's time-entry listing")
         self.cache = [relay_entry(e) for e in listed["entries"]]
         # A rerun on the same window starts from the fresh listing, not from
-        # the previous run's requests.
-        for stale in [self.dir / "requests.jsonl", self.dir / "closed", *self.dir.glob("answer-*.json")]:
+        # the previous run's requests. server.pid comes last: a watch hands
+        # out requests only once it is fresh, so never the ones removed here.
+        for stale in [self.dir / "server.pid", self.dir / "requests.jsonl", self.dir / "closed",
+                      *self.dir.glob("answer-*.json")]:
             stale.unlink(missing_ok=True)
         (self.dir / "requests.jsonl").touch()
-        (self.dir / "server.pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+        write_json(self.dir / "server.pid", os.getpid())
 
     def projects(self):
         return self.catalog
@@ -367,12 +408,12 @@ class RelayBackend:
         }
         with self.lock:
             self._absorb()
-            if any(r["day"] == date and r["project_id"] == request["project_id"] for r in self.outstanding.values()):
+            if any(r["day"] == date and r["project_id"] == request["project_id"] for r, _ in self.outstanding.values()):
                 raise Conflict(
                     f"an earlier send for {date} is still waiting for Claude — it may yet reach Workoholic; "
                     "wait for it, or check the day in Workoholic before sending again"
                 )
-            self.outstanding[request_id] = request
+            self.outstanding[request_id] = (request, minutes)
             with open(self.dir / "requests.jsonl", "a", encoding="utf-8") as f:
                 f.write(json.dumps(request, ensure_ascii=False) + "\n")
         deadline = time.monotonic() + self.timeout
@@ -384,14 +425,26 @@ class RelayBackend:
             time.sleep(0.2)
         raise ServiceError(
             f"Claude did not answer within {round(self.timeout)} s — is the /worklog session still running? "
-            "The request stays open; if it is answered later, a reload shows the entry."
+            "The request stays open; if it is answered later, the entry shows here after a reload."
         )
 
     def update(self, entry_id, hours, notes):
         raise ValueError("Workoholic entries cannot be changed from here — edit them in Workoholic")
 
+    def beat(self):
+        """Heartbeat for the watch; also takes answers nobody is waiting for."""
+        try:
+            os.utime(self.dir / "server.pid")
+        except OSError:
+            pass
+        with self.lock:
+            self._absorb()
+
     def close(self, reason):
+        with self.lock:
+            self._absorb()
         write_json(self.dir / "closed", {"exit": reason})
+        (self.dir / "server.pid").unlink(missing_ok=True)
 
     def _answer(self, request_id):
         try:
@@ -401,22 +454,31 @@ class RelayBackend:
         return answer if answer is not None and check_answer(answer) is None else None
 
     def _settle(self, request_id, answer):
-        request = self.outstanding.pop(request_id)
+        request, minutes = self.outstanding.pop(request_id)
         if "error" in answer:
             if "day_entries" in answer:
-                self.cache = [e for e in self.cache if e["date"] != request["day"]]
-                self.cache += [relay_entry(e) for e in answer["day_entries"]]
+                # The listing replaces what it can speak for: the entries it
+                # names and the day's entries of the request's project and
+                # work type. Other projects' entries stay, so an answer that
+                # lists only the matching ones does not empty their days.
+                fresh = [relay_entry(e) for e in answer["day_entries"]]
+                named = {e["id"] for e in fresh}
+                self.cache = [
+                    e for e in self.cache
+                    if e["id"] not in named and not (
+                        e["date"] == request["day"] and e["project_id"] == request["project_id"]
+                        and e["task_id"] == request["work_type_id"])
+                ] + fresh
             raise ServiceError(answer["error"])
-        hours, minutes = request["duration"].split(":")
         entry = {
             "id": _uuid_id(answer["entry_id"]),
             "date": request["day"],
-            "hours": round((int(hours) * 60 + int(minutes)) / 60, 4),
+            "hours": round(minutes / 60, 4),
             "notes": request["description"],
             "project_id": request["project_id"],
             "task_id": request["work_type_id"],
         }
-        self.cache.append(entry)
+        self.cache = [e for e in self.cache if e["id"] != entry["id"]] + [entry]
         return entry
 
     def _absorb(self):
@@ -424,10 +486,13 @@ class RelayBackend:
         for request_id in list(self.outstanding):
             answer = self._answer(request_id)
             if answer is not None:
+                request = self.outstanding[request_id][0]
                 try:
-                    self._settle(request_id, answer)
+                    entry = self._settle(request_id, answer)
                 except ServiceError:
-                    pass
+                    continue
+                if self.on_late:
+                    self.on_late(request, entry)
 
 
 BACKEND = ScriptBackend()
@@ -484,7 +549,7 @@ class App:
             "service": SERVICE["name"],
             "flag": SERVICE["flag"],
             "can_update": BACKEND.can_update,
-            "relayed": SERVICE["backend"] == "relay",
+            "relayed": BACKEND.relayed,
             "from": self.opts.date_from,
             "to": self.opts.date_to,
             "task_name": self.opts.task_name,
@@ -542,6 +607,19 @@ class App:
         # Re-read the tracker on every write: the page's copy may be stale (a
         # second tab, an entry added in the tracker meanwhile).
         existing = [as_id(e["id"]) for e in self.entries(project_id) if e["date"] == date]
+        # The page says which entries it showed for the day. One it did not
+        # show (added meanwhile, or by a send it had given up on) means the
+        # user decided on a stale picture, "New entry" included.
+        shown = body.get("shown")
+        if shown is not None:
+            if not isinstance(shown, list) or any(as_id(i) is None for i in shown):
+                raise ValueError(f"shown must be a list of {SERVICE['name']} ids")
+            unseen = [i for i in existing if i not in {as_id(s) for s in shown}]
+            if unseen:
+                raise Conflict(
+                    f"{date} holds entry {', '.join(f'#{i}' for i in unseen)} in {SERVICE['name']} that this page "
+                    "had not shown yet — it shows now; check the day and send again if it still needs an entry"
+                )
         if entry_id is not None:
             if entry_id not in existing:
                 raise ValueError(f"entry {entry_id} is not a {self.opts.task_name} entry of this project on {date}")
@@ -555,8 +633,18 @@ class App:
                 )
             entry = BACKEND.log(date, hours, self.project(project_id), notes, existing)
             action = "created"
-        print(json.dumps({"action": action, "date": date, "hours": hours, "entry_id": entry["id"]}), flush=True)
         result = {"action": action, "entry": entry}
+        warning = self.record(action, date, hours, notes, entry["id"], project_id)
+        if warning:
+            result["warning"] = warning
+        return result
+
+    def record(self, action, date, hours, notes, entry_id, project_id, late=False):
+        """Report an entry the tracker now holds on stdout and in the batch file."""
+        line = {"action": action, "date": date, "hours": hours, "entry_id": entry_id}
+        if late:
+            line["late"] = True
+        print(json.dumps(line), flush=True)
         # The tracker already holds the entry; a failed write-back must not hide that.
         try:
             with self.lock:
@@ -566,11 +654,18 @@ class App:
                     row = {"date": date}
                     batch.append(row)
                     batch.sort(key=lambda r: r["date"], reverse=True)
-                row.update(hours=hours, notes=notes, entry_id=entry["id"], project_id=project_id)
+                row.update(hours=hours, notes=notes, entry_id=entry_id, project_id=project_id)
                 write_json(self.opts.batch, batch)
         except (OSError, ValueError) as e:
-            result["warning"] = f"entry #{entry['id']} is in {SERVICE['name']}, but {self.opts.batch} was not updated: {e}"
-        return result
+            return f"entry #{entry_id} is in {SERVICE['name']}, but {self.opts.batch} was not updated: {e}"
+        return None
+
+    def record_late(self, request, entry):
+        """An answer nobody was waiting for any more: same bookkeeping as a send that returned."""
+        warning = self.record("created", entry["date"], entry["hours"], entry["notes"], entry["id"],
+                              entry["project_id"], late=True)
+        if warning:
+            print(f"worklog-app: {warning}", file=sys.stderr, flush=True)
 
 
 def make_handler(app, host_ok):
@@ -676,27 +771,55 @@ def make_handler(app, host_ok):
     return Handler
 
 
+def _mtime(path):
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
+
+
 def watch_main(directory, once):
-    """Print each relay request that has no answer yet; end with the server."""
+    """Print each relay request that has no answer yet; end with the server.
+
+    The server is alive while its heartbeat (server.pid's mtime) is fresh; a
+    pid alone would outlive a crash once the number is reused. For the first
+    WATCH_GRACE seconds a `closed` file or a missing heartbeat from before
+    this watch started is not believed: they are a previous run's leftovers
+    when the watch was started alongside the server.
+    """
+    directory = Path(directory)
     seen = set()
+    started, mono_start, stale_since = time.time(), time.monotonic(), None
     while True:
+        in_grace = time.monotonic() - mono_start < WATCH_GRACE
+        beat = _mtime(directory / "server.pid")
+        alive = beat is not None and time.time() - beat < BEAT_STALE
         emitted = False
-        for request in relay_requests(directory):
-            if request["id"] not in seen and not relay_answer_path(directory, request["id"]).exists():
-                seen.add(request["id"])
-                emitted = True
-                print(json.dumps(request, ensure_ascii=False), flush=True)
+        if alive:
+            for request in relay_requests(directory):
+                if request["id"] not in seen and not relay_answer_path(directory, request["id"]).exists():
+                    seen.add(request["id"])
+                    emitted = True
+                    print(json.dumps(request, ensure_ascii=False), flush=True)
         if once and emitted:
             return 0
-        closed = Path(directory) / "closed"
-        if closed.exists():
-            print(closed.read_text(encoding="utf-8").strip(), flush=True)
-            return 0
-        try:
-            os.kill(int((Path(directory) / "server.pid").read_text(encoding="utf-8")), 0)
-        except (OSError, ValueError):
-            print(json.dumps({"exit": "server gone"}), flush=True)
-            return 0
+        closed = _mtime(directory / "closed")
+        if closed is not None and (closed >= started - 1 or not in_grace):
+            try:
+                # One line, like every other line of the watch.
+                print(json.dumps(read_json(directory / "closed", {"exit": "server gone"})), flush=True)
+                return 0
+            except (OSError, ValueError):
+                pass  # a server starting right now removed it, or is still writing it
+        if alive:
+            stale_since = None
+        else:
+            stale_since = stale_since if stale_since is not None else time.monotonic()
+            # Two missed beats in a row, so a machine waking from sleep has
+            # time to touch the file again.
+            if not in_grace and time.monotonic() - stale_since > 2 * BEAT:
+                print(json.dumps({"exit": "server gone"}), flush=True)
+                return 0
         time.sleep(0.5)
 
 
@@ -753,8 +876,13 @@ def main():
         catalog = Path(opts.catalog) if opts.catalog else SERVICE["catalog"]
         try:
             BACKEND = RelayBackend(opts.relay, read_json(catalog, {}), opts.relay_timeout)
-        except (ValueError, AttributeError) as e:
+        except (ValueError, OSError) as e:
             ap.error(f"{catalog} or {opts.relay}: {e}")
+        # Work types are global, so without the named one no project could be logged to.
+        names = [t["task"] for t in BACKEND.tasks]
+        if opts.task_name.casefold() not in [n.casefold() for n in names]:
+            ap.error(f"{catalog} has no work type named {opts.task_name!r} (it has: {', '.join(names) or 'none'}) — "
+                     "pass --task-name with one of them")
     if opts.project is not None:
         if not re.fullmatch(SERVICE["id_text"], opts.project):
             ap.error(f"--project must be a {SERVICE['name']} id")
@@ -767,6 +895,8 @@ def main():
         ap.error(f"{opts.batch} {problem}")
 
     app = App(opts)
+    if BACKEND.relayed:
+        BACKEND.on_late = app.record_late
     server = ThreadingHTTPServer(("127.0.0.1", opts.port), None)
     port = server.server_address[1]
     server.RequestHandlerClass = make_handler(app, {f"127.0.0.1:{port}", f"localhost:{port}"})
@@ -777,12 +907,13 @@ def main():
         webbrowser.open(url)
 
     reason = "done"
-    while not app.done.wait(5):
+    while not app.done.wait(BEAT):
+        BACKEND.beat()
         if time.monotonic() - app.last_request > opts.idle_minutes * 60:
             reason = "idle"
             break
+    BACKEND.close(reason)  # may still report a late answer, so before the exit line
     print(json.dumps({"exit": reason}), flush=True)
-    BACKEND.close(reason)
     server.shutdown()
     return 0
 

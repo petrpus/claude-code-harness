@@ -127,13 +127,14 @@ and sends them on a local page: a project select, what the tracker already
 holds for that project and task in the window, and an editable proposal per
 day with a button that creates the entry or updates the existing one.
 
-Each tracker is reached only through its bundled script, `harvest.sh` or
-`clockify.sh` (curl + jq, no MCP). Both have the same commands (`setup`, `me`,
-`projects`, `entries`, `log`, `update`, `delete`) and output shapes. Below,
-`{tracker}` is `harvest` or `clockify` and `{tracker}.sh` its script.
-`worklog-app.py` (python3, standard library only) serves the page on
-127.0.0.1 and calls the script for every read and write, so the token never
-reaches the page, the chat or this skill. The scripts live in this skill's
+Harvest and Clockify are reached only through their bundled scripts,
+`harvest.sh` and `clockify.sh` (curl + jq, no MCP). Both have the same
+commands (`setup`, `me`, `projects`, `entries`, `log`, `update`, `delete`) and
+output shapes. Below, `{tracker}` is `harvest` or `clockify` and
+`{tracker}.sh` its script. `worklog-app.py` (python3, standard library only)
+serves the page on 127.0.0.1 and calls the script for every read and write,
+so the token never reaches the page, the chat or this skill. Workoholic is
+the one tracker without a script or a token of its own: see `### Workoholic`. The scripts live in this skill's
 directory and are not on `PATH`: call them by the full path shown in each
 step. `tmp/` is the consumer project's gitignored `tmp/`.
 
@@ -296,6 +297,10 @@ Every day needs notes: Workoholic refuses an entry without a description.
 project the user expects, call `list_projects_for_time` and write its result
 there, verbatim. Copy ids exactly: the server refuses a file with a malformed
 id. Pick the project that fits the repo from the catalog, as in step 2.
+Entries go on the work type named **Programming**. If the catalog's
+`work_types` has none of that name, the server refuses to start and lists the
+names it found: ask the user which one is their programming work and pass it
+as `--task-name "<name>"` in step 3.
 
 **3. Page and watch.** Start the server as a background task:
 
@@ -305,10 +310,15 @@ python3 ${CLAUDE_PLUGIN_ROOT}/skills/worklog/worklog-app.py \
   --relay {relay} --project {project_id} --repo "$(git rev-parse --show-toplevel)" --open
 ```
 
-Give the user the URL from its first output line, and tell them that every
-send is written by you, so it takes a moment and needs this session running.
-Then watch for the page's requests with the Monitor tool, at its longest
-timeout, and start it again whenever it expires while the server still runs:
+Wait for its first output line, the URL, before starting the watch. Give the
+URL to the user and tell them in two lines what the page does here: a row's
+button creates that day's entry (“Send all changes” sends every changed row
+after an inline confirm), an entry already in Workoholic cannot be changed
+from the page, only joined by a “New entry”, and every send is written by
+you, so it takes a moment and needs this session running. Do not describe the
+buttons as updating anything. Then watch for the page's requests with the
+Monitor tool, at its longest timeout, and start it again whenever it expires
+while the server still runs:
 
 ```bash
 python3 ${CLAUDE_PLUGIN_ROOT}/skills/worklog/worklog-app.py --watch {relay}
@@ -325,29 +335,48 @@ again after a restart until it is answered:
 
 Answer each request, one at a time, in the order they arrive:
 
-1. Call `list_time_entries` with `from` = `to` = `day`. The ids of that day's
-   entries with the request's `project_id` and `work_type_id` must be exactly
-   `expect_entry_ids`. If they are not, the page is stale: write nothing and
-   answer with an error and the day's entries as listed.
-2. Otherwise call `create_time_entry` with the request's `day`, `duration`,
+1. Call `list_time_entries` with `from` = `to` = `day` and take that day's
+   entries with the request's `project_id` and `work_type_id`. Compare their
+   ids with `expect_entry_ids`:
+   - **the same ids** → go on with 2;
+   - **one extra entry with exactly the request's duration and description**
+     → it is this request's own entry, written by an earlier attempt whose
+     answer was lost (the watch printed the request again because it had no
+     answer). Write nothing and answer with that entry's id, as in 3;
+   - **anything else** → the page is stale. Write nothing and answer with an
+     error and `day_entries`: **every** entry the listing returned for that
+     day, all projects and work types, unchanged.
+2. Call `create_time_entry` with the request's `day`, `duration`,
    `project_id`, `work_type_id`, `description` and `idempotency_key`,
-   unchanged, and no `todo_id`.
+   unchanged, and no `todo_id`. Never make up another key: the same key a
+   second time creates nothing, which is what makes a repeated request safe.
+   If the call reports that the key was already used, list the day again and
+   answer with the id of the entry that carries the request's duration and
+   description.
 3. Answer with the new entry's id, or with the connector's refusal as it is:
 
 ```bash
 python3 ${CLAUDE_PLUGIN_ROOT}/skills/worklog/worklog-app.py --answer {relay} {id} <<'JSON'
 {"entry_id": "…"}
 JSON
-# or: {"error": "2026-10-14 already holds an entry the page did not show", "day_entries": [ …the day's entries… ]}
+# or: {"error": "2026-10-14 already holds an entry the page did not show", "day_entries": [ …every entry of that day… ]}
 ```
 
-The page waits 180 s for an answer. Answer a request you reach later than
-that all the same: the server takes a late answer, and an unanswered request
-blocks that day on the page. A `{"exit": …}` line means the server has ended
-and the watch with it.
+If `--answer` itself fails after `create_time_entry` succeeded, run it again
+with the same id until it is stored; “already answered” means an earlier run
+got through.
 
-**4. Report.** As in step 4. There is no undo from here: the user deletes or
-edits an entry in Workoholic.
+The page waits 180 s for an answer. Answer a request you reach later than
+that all the same: the server takes a late answer, reports it like any other
+entry, and an unanswered request blocks that day on the page. A
+`{"exit": …}` line means the server has ended and the watch with it:
+`"done"` or `"idle"` as in step 4, `"server gone"` when the server died
+without saying so — tell the user and start again from step 2.
+
+**4. Report.** As in step 4; a stdout line with `"late": true` is an entry
+whose answer came after the page had stopped waiting — it is in Workoholic
+like the others, so report it. There is no undo from here: the user deletes
+or edits an entry in Workoholic.
 
 ### Rules
 
@@ -357,7 +386,9 @@ edits an entry in Workoholic.
   `create_time_entry` only to answer a request the watch printed, with that
   request's values.
 - The page and the server never see the token; it stays in
-  `~/.config/{tracker}/env`, read only by `{tracker}.sh`.
+  `~/.config/{tracker}/env`, read only by `{tracker}.sh`. Workoholic has no
+  token on disk at all: the connector holds the user's sign-in, and the page
+  and the server only ever see what you wrote into the relay directory.
 - The server binds 127.0.0.1 only and exits on Done or when idle. Never expose
   it on another interface or forward its port. The key reaches the browser on
   its command line, so another account on the same machine could read it from
@@ -399,4 +430,5 @@ edits an entry in Workoholic.
 - **`--harvest` / `--clockify` / `--workoholic` with no commits by the user in the window** → say so and stop; there is nothing to log.
 - **`{tracker}.sh projects` prints `[]`** (no active assignments in Harvest, no active project in the Clockify workspace) → stop and say so.
 - **`--harvest` / `--clockify` without python3** → say so; the page needs it. `{tracker}.sh log` / `update` still work by hand.
+- **`--workoholic` without python3** → say so and stop; the page needs it and there is no script to fall back on. Do not call `create_time_entry` from the digest instead.
 - **`--workoholic` and the session ends while the page is open** → the page's sends time out and say so; nothing is written. Run `/worklog --workoholic` again.
