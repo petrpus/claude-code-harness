@@ -33,7 +33,8 @@
 #      against a bare git remote and a fake `gh`.
 #      scripts/test-harvest.sh drives skills/worklog/harvest.sh and
 #      worklog-app.py against a stub `curl` playing the Harvest API;
-#      scripts/test-clockify.sh does the same for clockify.sh and Clockify.
+#      scripts/test-clockify.sh does the same for clockify.sh and Clockify;
+#      scripts/test-workoholic.sh plays the agent on worklog-app.py's relay.
 #   8. bash -n over hooks/*.sh, scripts/*.sh, skills/**/*.sh — a syntax floor
 #      that stands even if check-consistency's own walk regresses.
 #
@@ -445,6 +446,19 @@ if [[ -f scripts/test-clockify.sh ]]; then
   fi
 else
   note "scripts/test-clockify.sh is missing"
+fi
+
+# Workoholic has no script: the page's writes are relayed to the agent, which
+# calls the connector. The test plays that agent on the relay directory.
+section "worklog workoholic (relay to the agent)"
+if [[ -f scripts/test-workoholic.sh ]]; then
+  if bash scripts/test-workoholic.sh; then
+    ok "worklog workoholic passed"
+  else
+    note "worklog workoholic failed (see above)"
+  fi
+else
+  note "scripts/test-workoholic.sh is missing"
 fi
 
 # ---------------------------------------------------------------------------

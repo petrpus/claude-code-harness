@@ -107,7 +107,7 @@ const el = (tag, props = {}, ...kids) => {
 };
 let state = null;
 const service = () => (state ? state.service : "the tracker");
-// Ids are opaque: Harvest's are numbers, Clockify's hex strings. The DOM only
+// Ids are opaque: Harvest's are numbers, Clockify's and Workoholic's strings. The DOM only
 // holds their text, so map it back to the id the server sent.
 const projectId = () => {
   const p = state && state.projects.find((x) => String(x.project_id) === $("project").value);
@@ -158,7 +158,11 @@ async function load() {
   $("title").textContent = `Worklog → ${state.service}`;
   $("now-head").textContent = `In ${state.service} now`;
   $("hint").textContent = `Nothing reaches ${state.service} until you press a row's button or “Send all changes”. `
-    + "A day with an existing entry updates that entry; pick “New entry” to add another one instead. Hours take 1.5, 1,5 or 1:30.";
+    + (state.can_update
+      ? "A day with an existing entry updates that entry; pick “New entry” to add another one instead."
+      : `An entry already in ${state.service} cannot be changed from here; pick “New entry” to add another one to that day.`)
+    + (state.relayed ? " Claude writes each entry for you, so a send takes a moment and needs the /worklog session running." : "")
+    + " Hours take 1.5, 1,5 or 1:30.";
   $("window").textContent = `Window ${state.from} – ${state.to}. Proposals come from the commits; edit them, then send.`;
   $("task").textContent = state.task_name;
   const sel = $("project");
@@ -211,12 +215,17 @@ function pending(date) {
   if (busy || !entriesOk || projectId() == null || h == null) return null;
   const target = targetOf(date);
   if (target !== "new") {
+    // Without updates an existing entry is final: only "New entry" sends.
+    if (!state.can_update) return null;
     const e = entries.find((x) => x.id === target);
     if (e && Number(e.hours) === h && (e.notes || "") === rs.notes.trim()) return null;
   }
   // `new` only when the user picked "New entry" beside existing ones; the
-  // server refuses a plain create on a day that already has an entry.
-  return { date, hours: h, notes: rs.notes.trim(), entry_id: target === "new" ? null : target, new: rs.target === "new" };
+  // server refuses a plain create on a day that already has an entry. `shown`
+  // is what this page listed for the day: the server refuses a write when the
+  // tracker holds an entry that is not in it.
+  return { date, hours: h, notes: rs.notes.trim(), entry_id: target === "new" ? null : target, new: rs.target === "new",
+    shown: dayEntries(date).map((e) => e.id) };
 }
 
 function render() {
@@ -242,7 +251,7 @@ function render() {
     const hours = el("input", { name: `hours-${r.date}`, value: rs.hours, inputMode: "decimal", placeholder: "h", ariaLabel: `${r.date} hours` });
     const notes = el("textarea", { name: `notes-${r.date}`, value: rs.notes, ariaLabel: `${r.date} notes` });
     const target = el("select", { name: `target-${r.date}`, ariaLabel: `${r.date} target` });
-    for (const e of list) target.append(el("option", { value: String(e.id), textContent: `Update #${shortId(e.id)} (${fmt(Number(e.hours))} h)` }));
+    for (const e of list) target.append(el("option", { value: String(e.id), textContent: `${state.can_update ? "Update" : "Keep"} #${shortId(e.id)} (${fmt(Number(e.hours))} h)` }));
     target.append(el("option", { value: "new", textContent: "New entry" }));
     target.value = String(targetOf(r.date));
     target.hidden = list.length === 0;
@@ -261,7 +270,7 @@ function render() {
       hours.setAttribute("aria-invalid", String(invalid));
       hours.title = invalid ? "0–24 h, e.g. 1.5, 1,5 or 1:30" : "";
       button.disabled = !p;
-      button.textContent = targetOf(r.date) === "new" ? "Create entry" : "Update entry";
+      button.textContent = targetOf(r.date) === "new" ? "Create entry" : state.can_update ? "Update entry" : "Already logged";
       tr.classList.toggle("changed", !!p);
       updateSendAll();
     };
@@ -311,6 +320,10 @@ async function applyRows(dates) {
   let failed = 0;
   for (const p of todo) {
     const rs = rowState.get(p.date);
+    if (state.relayed) {
+      rs.status = { kind: "", text: "Waiting for Claude to write it…" };
+      render();
+    }
     try {
       const res = await api("/api/apply", { project_id: pid, ...p });
       rs.entryId = res.entry.id;
